@@ -59,13 +59,15 @@ fn compiled_source_dispatch_matches_loopback_http_and_rejects_host_drift() {
     assert_eq!(direct_root.body, b"shared-result");
     assert_eq!(direct_query.body, b"sample=synthetic");
     assert_eq!(direct_body.body, b"synthetic-body");
+    assert!(runtime.dispatch(AppRequest::new(AppMethod::Get, "/missing"), &handler).is_err(),
+        "unknown route must fail in shared dispatch");
 
     let policy = AppPolicy::allow([AppCapability::HttpListen]);
     let server = NativeHttpServer::bind("127.0.0.1:0", &policy, HttpServerConfig::default()).expect("loopback bind");
     let address = server.local_addr().expect("server address");
     let app = runtime;
     let host_handler = handler;
-    let worker = thread::spawn(move || server.serve_n(&app, &host_handler, 4));
+    let worker = thread::spawn(move || server.serve_n(&app, &host_handler, 5));
 
     let host = format!("127.0.0.1:{}", address.port());
     let (status, body) = request(address, format!(
@@ -88,6 +90,12 @@ fn compiled_source_dispatch_matches_loopback_http_and_rejects_host_drift() {
 
     let (status, _) = request(address, b"GET / HTTP/1.1\r\nHost: attacker.example\r\nConnection: close\r\n\r\n");
     assert_eq!(status, 400, "Host drift must be rejected");
+
+    let (status, body) = request(address, format!(
+        "GET /missing HTTP/1.1\\r\\nHost: {host}\\r\\nConnection: close\\r\\n\\r\\n"
+    ).as_bytes());
+    assert_eq!(status, 404, "unknown routes must be surfaced as not found");
+    assert_eq!(body, b"Not Found");
 
     worker.join().expect("server thread").expect("bounded server run");
 }
