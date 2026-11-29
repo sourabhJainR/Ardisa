@@ -92,7 +92,7 @@ fn compiled_source_dispatch_matches_loopback_http_and_rejects_host_drift() {
     assert_eq!(status, 400, "Host drift must be rejected");
 
     let (status, body) = request(address, format!(
-        "GET /missing HTTP/1.1\\r\\nHost: {host}\\r\\nConnection: close\\r\\n\\r\\n"
+        "GET /missing HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
     ).as_bytes());
     assert_eq!(status, 404, "unknown routes must be surfaced as not found");
     assert_eq!(body, b"Not Found");
