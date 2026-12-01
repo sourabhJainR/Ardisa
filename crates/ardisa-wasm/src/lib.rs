@@ -87,17 +87,59 @@ mod browser_parity_tests {
 
     const SOURCE: &str = "module parity\napp parity\n  capability http_listen\n  route POST \"/echo\" echo\nfn echo(method: String, path: String, query: String, body: String) -> String\n  body\n";
 
+    fn compiled_artifact() -> String {
+        ardisa_core::compile_application_source(SOURCE)
+            .expect("shared application source compiles")
+            .program
+            .artifact
+    }
+
     #[wasm_bindgen_test]
     fn browser_wasm_matches_native_application_handler_result() {
-        let compiled = ardisa_core::compile_application_source(SOURCE)
-            .expect("shared application source compiles");
+        let artifact = compiled_artifact();
         let args = Array::new();
         args.push(&JsValue::from_str("POST"));
         args.push(&JsValue::from_str("/echo"));
         args.push(&JsValue::from_str(""));
         args.push(&JsValue::from_str("same-result"));
-        let result = run_artifact(&compiled.program.artifact, "echo", args.into())
+        let result = run_artifact(&artifact, "echo", args.into())
             .expect("browser runtime invocation succeeds");
         assert_eq!(result, "same-result");
+    }
+
+    #[wasm_bindgen_test]
+    fn browser_runtime_rejects_malformed_and_oversized_artifacts() {
+        assert!(run_artifact("not-an-ardisa-artifact", "echo", Array::new().into()).is_err());
+        let oversized = "x".repeat(MAX_ARTIFACT_BYTES + 1);
+        assert!(run_artifact(&oversized, "echo", Array::new().into()).is_err());
+    }
+
+    #[wasm_bindgen_test]
+    fn browser_runtime_rejects_invalid_entry_and_non_array_arguments() {
+        let artifact = compiled_artifact();
+        assert!(run_artifact(&artifact, "invalid-entry!", Array::new().into()).is_err());
+        assert!(run_artifact(&artifact, "echo", JsValue::from_str("not-an-array")).is_err());
+    }
+
+    #[wasm_bindgen_test]
+    fn browser_runtime_rejects_oversized_and_unsafe_arguments() {
+        let artifact = compiled_artifact();
+        let oversized_string = Array::new();
+        oversized_string.push(&JsValue::from_str(&"x".repeat(MAX_STRING_BYTES + 1)));
+        assert!(run_artifact(&artifact, "echo", oversized_string.into()).is_err());
+
+        let unsafe_integer = Array::new();
+        unsafe_integer.push(&JsValue::from_f64(9_007_199_254_740_992.0));
+        assert!(run_artifact(&artifact, "echo", unsafe_integer.into()).is_err());
+
+        let non_finite = Array::new();
+        non_finite.push(&JsValue::from_f64(f64::INFINITY));
+        assert!(run_artifact(&artifact, "echo", non_finite.into()).is_err());
+
+        let too_many = Array::new();
+        for _ in 0..=MAX_ARGUMENTS {
+            too_many.push(&JsValue::from_str("x"));
+        }
+        assert!(run_artifact(&artifact, "echo", too_many.into()).is_err());
     }
 }
