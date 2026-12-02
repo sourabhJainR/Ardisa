@@ -29,6 +29,32 @@ impl Default for DesktopConfig {
     fn default() -> Self { Self { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, title: "Ardisa Application", max_nodes: 512 } }
 }
 
+#[derive(Default)]
+struct CloseLifecycle {
+    requested: bool,
+    emitted: bool,
+}
+
+impl CloseLifecycle {
+    fn request(&mut self) {
+        self.requested = true;
+    }
+
+    fn is_requested(&self) -> bool {
+        self.requested
+    }
+
+    fn emit_closed_once(&mut self, events: &mut VecDeque<UiEvent>) {
+        if !self.emitted {
+            events.push_back(UiEvent {
+                node_id: None,
+                kind: UiEventKind::WindowClosed,
+            });
+            self.emitted = true;
+        }
+    }
+}
+
 pub struct MinifbDesktopHost {
     window: Window,
     config: DesktopConfig,
@@ -37,8 +63,7 @@ pub struct MinifbDesktopHost {
     focused_input: Option<u32>,
     input_values: std::collections::BTreeMap<u32, String>,
     previous_mouse_down: bool,
-    close_emitted: bool,
-    close_requested: bool,
+    close_lifecycle: CloseLifecycle,
     enabled_overrides: std::collections::BTreeMap<u32, bool>,
 }
 impl MinifbDesktopHost {
@@ -52,7 +77,7 @@ impl MinifbDesktopHost {
             .map_err(|error| AppError::Handler(format!("could not create native window: {error}")))?;
         Ok(Self { window, config, buffer: vec![BACKGROUND; config.width * config.height],
             events: VecDeque::new(), focused_input: None, input_values: Default::default(),
-            previous_mouse_down: false, close_emitted: false, close_requested: false, enabled_overrides: Default::default() })
+            previous_mouse_down: false, close_lifecycle: CloseLifecycle::default(), enabled_overrides: Default::default() })
     }
 
     fn draw_text(&mut self, x: usize, y: usize, value: &str, color: u32) {
@@ -124,8 +149,8 @@ impl MinifbDesktopHost {
         }
     }
     fn pump(&mut self, tree: &UiTree) -> Result<(), AppError> {
-        if self.close_requested || !self.window.is_open() {
-            if !self.close_emitted { self.events.push_back(UiEvent { node_id: None, kind: UiEventKind::WindowClosed }); self.close_emitted = true; }
+        if self.close_lifecycle.is_requested() || !self.window.is_open() {
+            self.close_lifecycle.emit_closed_once(&mut self.events);
             return Ok(());
         }
         self.draw_tree(tree);
@@ -180,7 +205,7 @@ impl DesktopHost for MinifbDesktopHost {
     fn next_event(&mut self) -> Result<Option<UiEvent>, AppError> { Ok(self.events.pop_front()) }
     fn apply(&mut self, action: &UiAction) -> Result<(), AppError> {
         match action {
-            UiAction::CloseWindow => { self.close_requested = true; },
+            UiAction::CloseWindow => { self.close_lifecycle.request(); },
             UiAction::SetText { node_id, text } if text.len() <= 4096 => { self.input_values.insert(*node_id, text.clone()); }
             UiAction::SetText { .. } => return Err(AppError::InvalidUiTree("desktop text exceeds byte limit".into())),
             UiAction::SetEnabled { node_id, enabled } => { self.enabled_overrides.insert(*node_id, *enabled); }
@@ -198,6 +223,46 @@ fn key_to_char(key: Key) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_lifecycle_emits_one_event_after_requested_close() {
+        let mut lifecycle = CloseLifecycle::default();
+        let mut events = VecDeque::new();
+
+        assert!(!lifecycle.is_requested());
+        lifecycle.request();
+        assert!(lifecycle.is_requested());
+        lifecycle.emit_closed_once(&mut events);
+        lifecycle.emit_closed_once(&mut events);
+
+        assert_eq!(
+            events.pop_front(),
+            Some(UiEvent {
+                node_id: None,
+                kind: UiEventKind::WindowClosed,
+            }),
+        );
+        assert_eq!(events.pop_front(), None);
+    }
+
+    #[test]
+    fn close_lifecycle_emits_one_event_for_external_window_close() {
+        let mut lifecycle = CloseLifecycle::default();
+        let mut events = VecDeque::new();
+
+        lifecycle.emit_closed_once(&mut events);
+        lifecycle.emit_closed_once(&mut events);
+
+        assert_eq!(
+            events.pop_front(),
+            Some(UiEvent {
+                node_id: None,
+                kind: UiEventKind::WindowClosed,
+            }),
+        );
+        assert_eq!(events.pop_front(), None);
+    }
+
     #[test]
     fn desktop_dimensions_are_bounded_before_window_creation() {
         let result = MinifbDesktopHost::new(DesktopConfig { width: usize::MAX, ..DesktopConfig::default() });
