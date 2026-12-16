@@ -3,7 +3,7 @@
 //! The renderer deliberately supports the bounded UiTree controls in the
 //! current application ABI. Native accessibility APIs and advanced text
 //! shaping are not claimed by this first backend.
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use ardisa_core::application::{AppError, DesktopHost, UiAction, UiEvent, UiEventKind, UiNode, UiNodeKind, UiTree};
 use font8x8::{UnicodeFonts, BASIC_FONTS};
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
@@ -30,26 +30,13 @@ impl Default for DesktopConfig {
 }
 
 #[derive(Default)]
-struct CloseLifecycle {
-    requested: bool,
-    emitted: bool,
-}
-
+struct CloseLifecycle { requested: bool, emitted: bool }
 impl CloseLifecycle {
-    fn request(&mut self) {
-        self.requested = true;
-    }
-
-    fn is_requested(&self) -> bool {
-        self.requested
-    }
-
+    fn request(&mut self) { self.requested = true; }
+    fn is_requested(&self) -> bool { self.requested }
     fn emit_closed_once(&mut self, events: &mut VecDeque<UiEvent>) {
         if !self.emitted {
-            events.push_back(UiEvent {
-                node_id: None,
-                kind: UiEventKind::WindowClosed,
-            });
+            events.push_back(UiEvent { node_id: None, kind: UiEventKind::WindowClosed });
             self.emitted = true;
         }
     }
@@ -64,7 +51,9 @@ pub struct MinifbDesktopHost {
     input_values: std::collections::BTreeMap<u32, String>,
     previous_mouse_down: bool,
     close_lifecycle: CloseLifecycle,
-    enabled_overrides: std::collections::BTreeMap<u32, bool>,
+    enabled_overrides: BTreeMap<u32, bool>,
+    active_node_ids: BTreeSet<u32>,
+    active_text_input_ids: BTreeSet<u32>,
 }
 impl MinifbDesktopHost {
     pub fn new(config: DesktopConfig) -> Result<Self, AppError> {
@@ -77,7 +66,7 @@ impl MinifbDesktopHost {
             .map_err(|error| AppError::Handler(format!("could not create native window: {error}")))?;
         Ok(Self { window, config, buffer: vec![BACKGROUND; config.width * config.height],
             events: VecDeque::new(), focused_input: None, input_values: Default::default(),
-            previous_mouse_down: false, close_lifecycle: CloseLifecycle::default(), enabled_overrides: Default::default() })
+            previous_mouse_down: false, close_lifecycle: CloseLifecycle::default(), enabled_overrides: Default::default(), active_node_ids: BTreeSet::new(), active_text_input_ids: BTreeSet::new() })
     }
 
     fn draw_text(&mut self, x: usize, y: usize, value: &str, color: u32) {
@@ -197,18 +186,49 @@ impl MinifbDesktopHost {
         Ok(())
     }
 }
+fn prune_inactive_node_state(
+    active_node_ids: &BTreeSet<u32>,
+    active_text_input_ids: &BTreeSet<u32>,
+    input_values: &mut BTreeMap<u32, String>,
+    enabled_overrides: &mut BTreeMap<u32, bool>,
+) {
+    input_values.retain(|node_id, _| active_text_input_ids.contains(node_id));
+    enabled_overrides.retain(|node_id, _| active_node_ids.contains(node_id));
+}
+
 impl DesktopHost for MinifbDesktopHost {
     fn present(&mut self, tree: &UiTree) -> Result<(), AppError> {
         if tree.nodes().len() > self.config.max_nodes { return Err(AppError::InvalidUiTree("desktop UI node limit exceeded".into())); }
+        self.active_node_ids = tree.nodes().keys().copied().collect();
+        self.active_text_input_ids = tree.nodes().values()
+            .filter(|node| node.kind == UiNodeKind::TextInput)
+            .map(|node| node.id)
+            .collect();
+        prune_inactive_node_state(&self.active_node_ids, &self.active_text_input_ids, &mut self.input_values, &mut self.enabled_overrides);
+        if self.focused_input.map_or(false, |id| {
+            tree.nodes().get(&id).map_or(true, |node| node.kind != UiNodeKind::TextInput)
+        }) {
+            self.focused_input = None;
+        }
         self.pump(tree)
     }
     fn next_event(&mut self) -> Result<Option<UiEvent>, AppError> { Ok(self.events.pop_front()) }
     fn apply(&mut self, action: &UiAction) -> Result<(), AppError> {
         match action {
             UiAction::CloseWindow => { self.close_lifecycle.request(); },
-            UiAction::SetText { node_id, text } if text.len() <= 4096 => { self.input_values.insert(*node_id, text.clone()); }
+            UiAction::SetText { node_id, text } if text.len() <= 4096 => {
+                if !self.active_text_input_ids.contains(node_id) {
+                    return Err(AppError::InvalidUiTree("desktop action references an inactive UI node".into()));
+                }
+                self.input_values.insert(*node_id, text.clone());
+            }
             UiAction::SetText { .. } => return Err(AppError::InvalidUiTree("desktop text exceeds byte limit".into())),
-            UiAction::SetEnabled { node_id, enabled } => { self.enabled_overrides.insert(*node_id, *enabled); }
+            UiAction::SetEnabled { node_id, enabled } => {
+                if !self.active_node_ids.contains(node_id) {
+                    return Err(AppError::InvalidUiTree("desktop action references an inactive UI node".into()));
+                }
+                self.enabled_overrides.insert(*node_id, *enabled);
+            }
         }
         Ok(())
     }
@@ -226,43 +246,19 @@ mod tests {
 
     #[test]
     fn close_lifecycle_emits_one_event_after_requested_close() {
-        let mut lifecycle = CloseLifecycle::default();
-        let mut events = VecDeque::new();
-
-        assert!(!lifecycle.is_requested());
-        lifecycle.request();
-        assert!(lifecycle.is_requested());
-        lifecycle.emit_closed_once(&mut events);
-        lifecycle.emit_closed_once(&mut events);
-
-        assert_eq!(
-            events.pop_front(),
-            Some(UiEvent {
-                node_id: None,
-                kind: UiEventKind::WindowClosed,
-            }),
-        );
+        let mut lifecycle = CloseLifecycle::default(); let mut events = VecDeque::new();
+        assert!(!lifecycle.is_requested()); lifecycle.request(); assert!(lifecycle.is_requested());
+        lifecycle.emit_closed_once(&mut events); lifecycle.emit_closed_once(&mut events);
+        assert_eq!(events.pop_front(), Some(UiEvent { node_id: None, kind: UiEventKind::WindowClosed }));
         assert_eq!(events.pop_front(), None);
     }
-
     #[test]
     fn close_lifecycle_emits_one_event_for_external_window_close() {
-        let mut lifecycle = CloseLifecycle::default();
-        let mut events = VecDeque::new();
-
-        lifecycle.emit_closed_once(&mut events);
-        lifecycle.emit_closed_once(&mut events);
-
-        assert_eq!(
-            events.pop_front(),
-            Some(UiEvent {
-                node_id: None,
-                kind: UiEventKind::WindowClosed,
-            }),
-        );
+        let mut lifecycle = CloseLifecycle::default(); let mut events = VecDeque::new();
+        lifecycle.emit_closed_once(&mut events); lifecycle.emit_closed_once(&mut events);
+        assert_eq!(events.pop_front(), Some(UiEvent { node_id: None, kind: UiEventKind::WindowClosed }));
         assert_eq!(events.pop_front(), None);
     }
-
     #[test]
     fn desktop_dimensions_are_bounded_before_window_creation() {
         let result = MinifbDesktopHost::new(DesktopConfig { width: usize::MAX, ..DesktopConfig::default() });
@@ -273,5 +269,25 @@ mod tests {
         assert_eq!(key_to_char(Key::A), Some('a'));
         assert_eq!(key_to_char(Key::Key9), Some('9'));
         assert_eq!(key_to_char(Key::Escape), None);
+    }
+
+    #[test]
+    fn tree_replacement_prunes_stale_node_state() {
+        let active = BTreeSet::from([2, 4]);
+        let mut inputs = BTreeMap::from([(2, "keep".to_string()), (3, "stale".to_string())]);
+        let mut enabled = BTreeMap::from([(4, false), (5, true)]);
+        prune_inactive_node_state(&active, &BTreeSet::from([2]), &mut inputs, &mut enabled);
+        assert_eq!(inputs, BTreeMap::from([(2, "keep".to_string())]));
+        assert_eq!(enabled, BTreeMap::from([(4, false)]));
+    }
+
+    #[test]
+    fn empty_tree_prunes_all_retained_node_state() {
+        let active = BTreeSet::new();
+        let mut inputs = BTreeMap::from([(1, "stale".to_string())]);
+        let mut enabled = BTreeMap::from([(1, false)]);
+        prune_inactive_node_state(&active, &BTreeSet::new(), &mut inputs, &mut enabled);
+        assert!(inputs.is_empty());
+        assert!(enabled.is_empty());
     }
 }
